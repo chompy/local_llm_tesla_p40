@@ -1,0 +1,44 @@
+# Multi-agent mode, long-context variant: two concurrent agents with 128K context
+# PER SLOT (q8_0 KV). Sibling of multi.yaml — that one stays the conservative 96K
+# default; this one trades the last few GiB of VRAM headroom for a bigger window.
+#
+# Everything here is merged on top of _global.yaml (same directory): shared args
+# and port come from there; only what differs per mode belongs in this file.
+# `args` is a mapping arg name -> value (~ = bare flag), not a list, so the merge works.
+#
+# Read by the same generator scripts as multi.yaml:
+# - scripts/generate_llama_server_cmd.py — builds the exact command line
+#   start_llama_server.sh runs (binary + --port + -hf + merged args)
+# - scripts/generate_opencode_json.py    — syncs the model into OpenCode's
+#   config: display name from model_key, context limit from --ctx-size in the
+#   merged args (both agent instances see the 128K slot limit), per-response
+#   output limit from -n/--predict if present (else 16384), and the provider
+#   baseURL from port
+
+description: "Two concurrent agents — two slots, 128K ctx each, q8_0 KV"
+model_key: "Swift-1.5-Qwen3.8-27b:Q4KM"
+hf_model: "mradermacher/Swift-1.5-Qwen3.8-27b-i1-GGUF:Q4_K_M"
+
+# Tuned for a Tesla V100 (sm_70 / Volta, FP16 tensor cores) with 32GB VRAM to
+# host TWO concurrent agent conversations at 128K each:
+#   weights + mmproj            ~17.5 GiB
+#   KV cache, 2 slots x 128K    ~8 GiB at q8_0 (+2 GiB over multi.yaml's 96K —
+#                               the same total KV as single mode's f16 @ 131K)
+#   compute buffers / graphs    ~3-4 GiB
+#   -> ~29-30 GiB under load. Fits, with less headroom than multi.yaml (~2.5GiB).
+# No system-RAM offloading is involved: llama.cpp has no KV-only RAM offload —
+# getting KV into host RAM means moving whole layers to CPU via -ngl (weights
+# included), which slows every token for both agents. Not needed at this budget.
+# Note the KV is preallocated in full for BOTH slots at startup: "both agents
+# rarely at max context" does not reduce VRAM usage, it just means decode speed
+# stays near single-agent rates most of the time (attention cost scales with
+# USED tokens, not the cap).
+args:
+  "--ctx-size": 131072                      # per-slot window; q8_0 KV keeps two slots on the card
+  "-ctk": q8_0                              # quantized KV: f16 at two slots would not fit 32GB
+  "-ctv": q8_0
+  "-np": 2                                  # two parallel slots = two independent KV caches
+  # Inherited from the single-agent V100 A/B pass (bench_draft_max.sh). Two slots
+  # hold twice the draft state and headroom is thinner here than in multi.yaml —
+  # if VRAM is tight under load, lower this before anything else.
+  "--spec-draft-n-max": 7
