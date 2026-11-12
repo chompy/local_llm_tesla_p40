@@ -2,31 +2,40 @@
 """
 Build an OpenCode runtime config from a template plus the model definition YAML.
 
-Starts from the repo's OpenCode config template (config/opencode.json.tmpl),
-syncs the model's display name, token limits and the provider baseURL into it,
-and writes the finished config into the isolated OpenCode home at
-.runtime/opencode/.config/opencode/opencode.json (or --output).
+Starts from the repo's OpenCode config template (config/opencode.json.tmpl) and
+fills in the few values that differ per model by plain find-and-replace of the
+$PLACEHOLDERS below, then writes the finished config into the isolated OpenCode
+home at .runtime/opencode/.config/opencode/opencode.json (or --output).
 start_opencode.sh then launches `opencode serve` with OPENCODE_CONFIG pointed at
 that file, so the template + the model YAML are the single source of truth
 instead of ~/.config/opencode/opencode.json.
 
-Synced from a model definition in config/models/ (merged with its _global.yaml,
-see scripts/model_config.py):
-- name:    display name derived from model_key (title-cased)
-- context: from --ctx-size in the merged args — OpenCode reports the real window
-            instead of its built-in default
-- output:  from -n/--predict when present (the per-response max_tokens sent to
-            llama-server), otherwise DEFAULT_OUTPUT_LIMIT. Both limit fields are
-            REQUIRED by OpenCode's schema — a limit with only `context` fails
-            validation and makes the whole model disappear.
-- baseURL: http://localhost:<port>, so the provider block tracks the port in
-            the model configs instead of drifting from it (no /v1 suffix — see
-            the note where it is set).
+The provider block is pre-set in the template (npm package, display name,
+variants); only these placeholders are substituted:
+- $PROVIDER_KEY:          constant 'local' — the id OpenCode shows as local/<model_key>
+- $PROVIDER_BASE_URL:     http://<host>:<port>, so the endpoint tracks the port in
+                           the model configs (no /v1 suffix — with this llama-server
+                           build the openai-compatible provider breaks when present)
+- $MODEL_KEY:             model_key from the YAML
+- $MODEL_NAME:            display name derived from model_key (title-cased)
+- $MODEL_CONTEXT_LENGTH:  --ctx-size from the merged args — OpenCode reports the real
+                           window instead of its built-in default. REQUIRED: OpenCode's
+                           schema needs both limit fields, and the template carries a
+                           fixed limit block, so a YAML without --ctx-size is an error.
+- $MODEL_OUTPUT_LIMIT:    -n/--predict when present (the per-response max_tokens sent
+                           to llama-server), otherwise DEFAULT_OUTPUT_LIMIT.
+
+Everything else in the generated config — including the model's variants block —
+comes verbatim from the template, so new model-level settings only need a template
+edit. The template is not valid JSON on its own (unquoted placeholder values); the
+generator validates that the substituted output parses as JSON and that no
+placeholder was left behind.
 """
 
 import yaml
 import json
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -48,9 +57,19 @@ DEFAULT_OUTPUT_LIMIT = 16384
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = REPO_ROOT / '.runtime' / 'opencode' / '.config' / 'opencode' / 'opencode.json'
 
-# The provider entry in the template that this script fills in (id == the key
-# OpenCode shows as local/<model_key>).
+# The provider id used in the template (OpenCode shows models as local/<model_key>).
 PROVIDER_KEY = 'local'
+
+# Placeholders the template may contain. Any $WORD left in the output after
+# substitution is a template/model-YAML mismatch and fails the build.
+PLACEHOLDERS = (
+    '$PROVIDER_KEY',
+    '$PROVIDER_BASE_URL',
+    '$MODEL_KEY',
+    '$MODEL_NAME',
+    '$MODEL_CONTEXT_LENGTH',
+    '$MODEL_OUTPUT_LIMIT',
+)
 
 
 def load_model(yaml_path: str):
@@ -61,15 +80,15 @@ def load_model(yaml_path: str):
         yaml_path: Path to the model YAML (config/models/*.yaml)
 
     Returns:
-        (model_key, port, entry) where entry is the OpenCode model dict
-        ({"name": ..., optionally "limit": {"context": N, "output": M}})
+        (model_key, port, display_name, ctx_size, out_size) where ctx_size comes
+        from --ctx-size and out_size from -n/--predict (None -> caller applies
+        DEFAULT_OUTPUT_LIMIT). Both limit values are REQUIRED by OpenCode's schema.
     """
     cfg = load_model_config(yaml_path)
     model_key = cfg['model_key']
 
     # Display name derived from the key the same way as before (title-cased).
     display_name = model_key.replace('-', ' ').replace('_', ' ').title()
-    entry: dict = {"name": display_name}
 
     args = cfg['args']
 
@@ -85,73 +104,68 @@ def load_model(yaml_path: str):
 
     # Dict-form args make these direct lookups (no token scanning needed).
     ctx_size = arg_int('--ctx-size')
+    if ctx_size is None:
+        print(f"Error: no --ctx-size in args for model '{model_key}'. The template carries a "
+              f"fixed limit block and OpenCode's schema requires both context and output, "
+              f"so every model YAML must define --ctx-size.", file=sys.stderr)
+        sys.exit(1)
+
     out_size = None
     for name in ('-n', '--predict', '--n-predict'):
         if args.get(name) is not None:
             out_size = arg_int(name)
             break
 
-    # OpenCode's schema requires BOTH context and output in a limit block;
-    # with no --ctx-size we omit the whole block rather than emit an invalid one.
-    if ctx_size is not None:
-        entry["limit"] = {"context": ctx_size, "output": out_size or DEFAULT_OUTPUT_LIMIT}
-    else:
-        print(f"Warning: no --ctx-size found in args for model '{model_key}', "
-              f"OpenCode will use its default context limit", file=sys.stderr)
-
-    return model_key, cfg['port'], entry
+    return model_key, cfg['port'], display_name, ctx_size, out_size
 
 
-def update_json_model(json_path: str, model_key: str, port: int, entry: dict,
-                      output_path: str = None, host: str = 'localhost') -> None:
+def render_template(template_text: str, model_key: str, port: int, display_name: str,
+                    ctx_size: int, output_limit: int, host: str = 'localhost') -> str:
     """
-    Fill the provider section of an OpenCode config template with the model from YAML.
+    Fill the template's placeholders with this model's values (plain find-and-replace).
 
     Args:
-        json_path: Path to the JSON template file (read-only source; never modified)
+        template_text: Raw text of config/opencode.json.tmpl (read-only source)
         model_key: The id under which the model is registered (provider/<key>)
         port: llama-server port — becomes options.baseURL so it tracks the model configs
-        entry: OpenCode model dict ({"name": ..., optionally "limit": {...}})
-        output_path: Optional output path (default: overwrite input file)
+        display_name: Model display name for OpenCode
+        ctx_size: Context window from --ctx-size (limit.context)
+        output_limit: Per-response output limit (limit.output)
         host: Host for the provider baseURL. 'localhost' for the local instance;
             pass this machine's LAN address to build a config for remote clients
+
+    Returns:
+        The finished config text, validated as parseable JSON with no leftover placeholders.
     """
-    # Load existing JSON
-    with open(json_path, 'r', encoding='utf-8') as f:
-        json_data = json.load(f)
+    replacements = {
+        '$PROVIDER_KEY': PROVIDER_KEY,
+        '$PROVIDER_BASE_URL': f'http://{host}:{port}',
+        '$MODEL_KEY': model_key,
+        '$MODEL_NAME': display_name,
+        '$MODEL_CONTEXT_LENGTH': str(ctx_size),
+        '$MODEL_OUTPUT_LIMIT': str(output_limit),
+    }
+    rendered = template_text
+    for placeholder, value in replacements.items():
+        rendered = rendered.replace(placeholder, value)
 
-    # Check if the expected structure exists
-    if 'provider' not in json_data:
-        print("Error: 'provider' key not found in JSON file", file=sys.stderr)
+    # Any $WORD left means a placeholder was missed or misspelled. This catches
+    # typos even inside quoted strings (where the JSON parse check below would not),
+    # with one legitimate exception: the template's own "$schema" key.
+    leftover = sorted(set(re.findall(r'\$[A-Za-z_][A-Za-z0-9_]*', rendered)) - {'$schema'})
+    if leftover:
+        print(f"Error: unreplaced placeholders in rendered config: {', '.join(leftover)}", file=sys.stderr)
         sys.exit(1)
 
-    if PROVIDER_KEY not in json_data['provider']:
-        print(f"Error: '{PROVIDER_KEY}' provider not found in JSON file", file=sys.stderr)
+    # The template is not valid JSON on its own (unquoted placeholder values); the
+    # finished config must be, so a broken edit fails here instead of at serve time.
+    try:
+        json.loads(rendered)
+    except json.JSONDecodeError as e:
+        print(f"Error: rendered config is not valid JSON: {e}", file=sys.stderr)
         sys.exit(1)
 
-    provider = json_data['provider'][PROVIDER_KEY]
-    if 'options' not in provider or 'baseURL' not in provider['options']:
-        print(f"Error: 'options.baseURL' not found under provider.{PROVIDER_KEY}", file=sys.stderr)
-        sys.exit(1)
-
-    # Sync the endpoint and replace models (entry already shaped for OpenCode).
-    # Note: no /v1 suffix — with this llama-server build the openai-compatible
-    # provider breaks when it is present.
-    provider['options']['baseURL'] = f"http://{host}:{port}"
-    provider['models'] = {model_key: entry}
-
-    # Save the updated JSON (template stays untouched; output is a fresh artifact).
-    # The default location lives inside .runtime/, which may not exist yet on a
-    # first-ever start, so create the parent tree if needed.
-    output_file = Path(output_path) if output_path else Path(json_path)
-    if output_file != Path(json_path):
-        output_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_file, 'w', encoding='utf-8') as f:
-        json.dump(json_data, f, indent=2, ensure_ascii=False)
-        f.write('\n')
-
-    print(f"Successfully updated model '{model_key}' in {output_file} "
-          f"(baseURL -> http://{host}:{port})")
+    return rendered
 
 
 def main():
@@ -164,7 +178,7 @@ def main():
     )
     parser.add_argument(
         'template_file',
-        help=f'Path to the OpenCode config template (JSON) to start from'
+        help=f'Path to the OpenCode config template to start from (config/opencode.json.tmpl)'
     )
     parser.add_argument(
         '-o', '--output',
@@ -192,28 +206,31 @@ def main():
     try:
         # Load the model from YAML
         print(f"Loading model from {args.yaml_file}...")
-        model_key, port, entry = load_model(args.yaml_file)
+        model_key, port, display_name, ctx_size, out_size = load_model(args.yaml_file)
+        output_limit = out_size or DEFAULT_OUTPUT_LIMIT
         print(f"Found model: {model_key}")
 
         # Fill the template and write the finished config (fresh every run —
-        # the template is a read-only source in the repo, so no backup needed)
+        # the template is a read-only source in the repo, so no backup needed).
+        # The default location lives inside .runtime/, which may not exist yet on a
+        # first-ever start, so create the parent tree if needed.
+        with open(args.template_file, 'r', encoding='utf-8') as f:
+            rendered = render_template(f.read(), model_key, port, display_name,
+                                       ctx_size, output_limit, args.host)
+
         print(f"Writing {args.output} from {args.template_file}...")
-        update_json_model(args.template_file, model_key, port, entry, args.output, args.host)
+        output_file = Path(args.output)
+        if output_file != Path(args.template_file):
+            output_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(output_file, 'w', encoding='utf-8') as f:
+            f.write(rendered)
 
         # Display summary
-        limit = entry.get('limit')
-        if limit:
-            suffix = f" (ctx {limit['context']}, out {limit['output']})"
-        else:
-            suffix = " (no --ctx-size found, default context limit)"
         print(f"\nUpdated model:")
-        print(f"  {model_key} -> {entry['name']}{suffix}")
+        print(f"  {model_key} -> {display_name} (ctx {ctx_size}, out {output_limit})")
 
     except yaml.YAMLError as e:
         print(f"Error parsing YAML file: {e}", file=sys.stderr)
-        sys.exit(1)
-    except json.JSONDecodeError as e:
-        print(f"Error parsing JSON file: {e}", file=sys.stderr)
         sys.exit(1)
     except SystemExit:
         raise

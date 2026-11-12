@@ -17,13 +17,45 @@
     "reserved": 10000
   },
   "provider": {
-    "local": {
+    "$PROVIDER_KEY": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "local",
+      "name": "$PROVIDER_KEY",
       "options": {
-        "baseURL": "http://localhost:5800"
+        "baseURL": "$PROVIDER_BASE_URL"
       },
-      "models": {}
+      "models": {
+        "$MODEL_KEY": {
+          "name": "$MODEL_NAME",
+          "limit": {
+            "context": $MODEL_CONTEXT_LENGTH,
+            "output": $MODEL_OUTPUT_LIMIT
+          },
+          "variants": {
+            "none": {
+              "reasoningEffort": "none"
+            },
+            "low": {
+              "reasoningEffort": "low",
+              "reasoning_budget_tokens": 512
+            },
+            "medium": {
+              "reasoningEffort": "medium",
+              "reasoning_budget_tokens": 2048
+            },
+            "xhigh": {
+              "reasoningEffort": "xhigh",
+              "reasoning_budget_tokens": 8192
+            },
+            "xhigh-no-preserve": {
+              "reasoningEffort": "xhigh",
+              "reasoning_budget_tokens": 8192,
+              "chat_template_kwargs": {
+                "preserve_thinking": false
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

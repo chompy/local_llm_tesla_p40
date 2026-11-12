@@ -47,7 +47,9 @@ else
   # the user's real ~/.config/opencode etc., and nothing installed by other
   # OpenCode usage on this machine can leak in. The explicit OPENCODE_CONFIG
   # file above is then the only config source (verified: /api/model registers
-  # exactly the template's models with no global merge). First start populates
+  # exactly the template's models with no global merge; the LAN client file at
+  # the repo root is named remote-opencode.json precisely so it is not merged in as
+  # project-level config). First start populates
   # OC_HOME lazily; deleting it gives a clean slate.
   echo "> Starting new $SCREEN_SESSION_NAME session"
   mkdir -p "$OC_HOME"
