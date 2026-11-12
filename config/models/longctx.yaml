@@ -1,0 +1,31 @@
+# Long-context single-agent mode: 256K context via a q8_0 KV cache.
+# Experimental sibling of single.yaml — trades a little KV precision for 2x the window.
+#
+# Everything here is merged on top of _global.yaml (same directory), exactly like
+# single.yaml; only what differs per mode belongs in this file.
+#
+# Memory: Swift 1.5 Qwen3.8 is a hybrid SSM/full-attention model (only ~1/4 of layers
+# hold KV), so the effective KV cost is ~64 KiB/token @f16 vs ~32 KiB/token @q8_0.
+# q8_0 at 256K therefore reserves the SAME ~8GiB as f16 at 131K — total footprint
+# matches single mode (~27GiB under load on this V100), just with double the window.
+#
+# Quality tradeoff: q8_0 KV is near-lossless (perplexity delta typically well under
+# 1%, needle-in-haystack barely moves) and multi.yaml already runs it daily. The
+# bigger risk at 256K is position scaling beyond the model's native window, which
+# degrades long-range recall independently of KV bits — 256K is still inside the
+# Qwen3 family's YaRN-supported range. q4_0 would halve the cache again (~23GiB
+# total) but measurably hurts long-range retrieval; not worth it for agent work that
+# must recall exact details from early in a session.
+
+description: "Single agent — 256K context, q8_0 KV cache (experimental)"
+model_key: "Swift-1.5-Qwen3.8-27b:Q4KM"
+hf_model: "mradermacher/Swift-1.5-Qwen3.8-27b-i1-GGUF:Q4_K_M"
+
+args:
+  "--ctx-size": 262144                      # 2x single mode's window; q8_0 KV pays for it
+  "-ctk": q8_0                              # half the per-token KV bytes of f16
+  "-ctv": q8_0
+  "-np": 1                                  # one slot (multi mode uses -np 2)
+  # Inherited from single.yaml's A/B optimum (bench_draft_max.sh, ~6K prefill). The
+  # optimum can shift at 256K — re-run the bench against this file if speed matters.
+  "--spec-draft-n-max": 7

@@ -7,7 +7,7 @@ This repo contains scripts and configuration files I use to run LLMs locally for
 
 My setup has a Nvidia Tesla V100 (32GB VRAM, sm_70 / Volta — FP16 tensor cores) GPU with 32GB of system memory.
 
-The stack serves `mradermacher/Swift-1.5-Qwen3.8-27b-i1-GGUF:Q4_K_M` (~17GB). Since only one model is used there is no multiplexer in front of the server (llama-swap was dropped for that reason); everything about the launch lives in `config/models/`: one YAML per serving mode (`single.yaml` — one agent, full 131K context; `multi.yaml` — two concurrent agents on parallel slots), each merged on top of a shared `_global.yaml`. The args are tuned for the V100 and verified to fit: Swift 1.5 Qwen3.8 is a hybrid SSM/full-attention model (only ~1/4 of layers hold KV), so even an f16 KV cache at 131K context keeps the single-agent server around ~27GiB under load — comfortable headroom on the card's 32GB alongside the weights. Speculative decoding uses the MTP layer shipped inside the GGUF itself (`--spec-type draft-mtp`), no separate draft model needed; the optimal `--spec-draft-n-max` for this GPU and context size was found with `scripts/bench_draft_max.sh`.
+The stack serves `mradermacher/Swift-1.5-Qwen3.8-27b-i1-GGUF:Q4_K_M` (~17GB). Since only one model is used there is no multiplexer in front of the server (llama-swap was dropped for that reason); everything about the launch lives in `config/models/`: one YAML per serving mode (`single.yaml` — one agent, full 131K context; `longctx.yaml` — one agent with a 256K window via q8_0 KV, experimental; `multi.yaml` — two concurrent agents on parallel slots), each merged on top of a shared `_global.yaml`. The args are tuned for the V100 and verified to fit: Swift 1.5 Qwen3.8 is a hybrid SSM/full-attention model (only ~1/4 of layers hold KV), so even an f16 KV cache at 131K context keeps the single-agent server around ~27GiB under load — comfortable headroom on the card's 32GB alongside the weights. Speculative decoding uses the MTP layer shipped inside the GGUF itself (`--spec-type draft-mtp`), no separate draft model needed; the optimal `--spec-draft-n-max` for this GPU and context size was found with `scripts/bench_draft_max.sh`.
 
 ## Dependencies
 
@@ -39,6 +39,8 @@ On first run llama.cpp is cloned and compiled with CUDA, which takes a long time
 ### Model configs
 
 **`config/models/single.yaml`** — single agent: full 131K context with an f16 KV cache; the everyday setup.
+
+**`config/models/longctx.yaml`** — single agent, experimental: **256K context** with a q8_0 KV cache. The hybrid model's effective KV cost is ~half at 8-bit, so 256K/q8_0 reserves the same ~8GiB as 131K/f16 (total footprint matches single mode). q8_0 KV is near-lossless; the main quality risk at this size is position scaling beyond the model's native window, not the KV quantization.
 
 **`config/models/multi.yaml`** — two agents: one llama-server with **two parallel slots** (`-np 2`, 96K context per slot, q8_0 KV cache) plus the same local OpenCode instance on :4096. The second agent runs remotely from another machine and talks to the same llama-server directly over the network (it binds `0.0.0.0:5800`, OpenAI-compatible API). Both agents generate concurrently; while both are active each gets roughly half the single-agent token rate.
 
@@ -86,6 +88,7 @@ Note that running `start.sh` while *any* model server is up refuses to start —
 
 - `config/models/_global.yaml` — settings shared by every model config: the server `port` plus the args all modes launch with. A model's YAML is merged on top of it, so anything a mode does differently only has to live in that file
 - `config/models/single.yaml` — single-agent mode: what is served (`model_key`, `-hf` repo) and the args that differ from `_global.yaml` (full 131K ctx, f16 KV; see the comments in the file for the V100-specific reasoning). Read by both generator scripts via `start.sh`
+- `config/models/longctx.yaml` — experimental single-agent mode: same model at 256K context with q8_0 KV (same VRAM footprint as single mode, double the window; see the comments in the file for the tradeoff)
 - `config/models/multi.yaml` — two-agent mode: same model, launched with `-np 2`, 96K context per slot and q8_0 KV so two concurrent conversations fit the card. Read by both generator scripts via `start.sh`
 - The `args` block in these files is a **mapping** of arg name to value (not a list) — that's what makes the `_global.yaml` merge possible; a null value (`~`) means a bare flag with no argument, and values YAML 1.1 would misparse as booleans (notably unquoted `on`) must be quoted
 - `config/chat_template.jinja` — chat template passed to llama-server via `--chat-template-file` together with `--jinja`
