@@ -38,6 +38,13 @@ args:
   "-ctk": q8_0                              # quantized KV: f16 at two slots would not fit 32GB
   "-ctv": q8_0
   "-np": 2                                  # two parallel slots = two independent KV caches
+  # Smaller prompt chunk than _global's 8192: the server time-slices its slots, and a
+  # slot prefilling monopolizes the engine for one full -ub chunk at a time — so with
+  # two agents, 8192-sized chunks freeze the other agent's output in long bursts (most
+  # visible during OpenCode compaction). 2048 quarters each burst; total prefill gets
+  # slightly slower (the V100 A/B favored bigger ub for raw speed), which matters less
+  # here than keeping both agents responsive. Single-agent modes keep _global's 8192.
+  "-ub": 2048
   # Single mode's A/B optimum is 7 (bench_draft_max.sh), but with two slots on
   # this V100 the server failed to launch at 7 — the startup VRAM peak exceeded
   # the card. 2 is verified working (steady state ~24.2GiB, see above).
