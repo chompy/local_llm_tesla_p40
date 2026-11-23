@@ -35,8 +35,9 @@ args:
   "-ctk": q8_0                              # quantized KV: f16 at two slots would not fit 32GB
   "-ctv": q8_0
   "-np": 2                                  # two parallel slots = two independent KV caches
-  # Inherited from the single-agent V100 A/B pass (scripts/bench_draft_max.sh:
-  # 2: 48.13, 3: 48.66, 5: 45.95, 7: 53.06 tok/s). Re-verify on first multi
-  # launch with nvidia-smi — two slots hold twice the draft state; if VRAM is
-  # tight, lower this before dropping to q4_0 KV.
-  "--spec-draft-n-max": 7
+  # Single mode's A/B pass (scripts/bench_draft_max.sh: 2: 48.13, 3: 48.66,
+  # 5: 45.95, 7: 53.06 tok/s) found 7 optimal for ONE slot; with two slots the
+  # startup VRAM peak no longer fits this card, so 2 is used (verified working in
+  # multi-long). If you want more draft depth at 96K, raise it step by step and
+  # watch nvidia-smi at launch.
+  "--spec-draft-n-max": 2

@@ -44,7 +44,7 @@ On first run llama.cpp is cloned and compiled with CUDA, which takes a long time
 
 **`config/models/multi.yaml`** — two agents: one llama-server with **two parallel slots** (`-np 2`, 96K context per slot, q8_0 KV cache) plus the same local OpenCode instance on :4096. The second agent runs remotely from another machine and talks to the same llama-server directly over the network (it binds `0.0.0.0:5800`, OpenAI-compatible API). Both agents generate concurrently; while both are active each gets roughly half the single-agent token rate.
 
-**`config/models/multi-long.yaml`** — two agents, long-context variant: **128K context per slot** (q8_0 KV). Two 128K q8_0 slots use the same total KV as single mode's f16 @ 131K, so it fits the card at ~29-30GiB under load with less headroom than `multi.yaml`. No system-RAM offloading involved (llama.cpp has no KV-only RAM offload; layer placement via `-ngl` would slow every token for both agents).
+**`config/models/multi-long.yaml`** — two agents, long-context variant: **128K context per slot** (q8_0 KV). Measured steady state is ~24GiB on the V100 with ~8GiB headroom, and it stays flat while a slot prefills 120K tokens — the KV pool is fully preallocated at startup, so that `nvidia-smi` number IS this mode's ceiling. No system-RAM offloading involved (llama.cpp has no KV-only RAM offload; layer placement via `-ngl` would slow every token for both agents).
 
 ```sh
 ./stop.sh && ./start.sh multi        # or: ./start.sh multi-long
@@ -92,7 +92,7 @@ Note that running `start.sh` while *any* model server is up refuses to start —
 - `config/models/single.yaml` — single-agent mode: what is served (`model_key`, `-hf` repo) and the args that differ from `_global.yaml` (full 131K ctx, f16 KV; see the comments in the file for the V100-specific reasoning). Read by both generator scripts via `start.sh`
 - `config/models/longctx.yaml` — experimental single-agent mode: same model at 256K context with q8_0 KV (same VRAM footprint as single mode, double the window; see the comments in the file for the tradeoff)
 - `config/models/multi.yaml` — two-agent mode: same model, launched with `-np 2`, 96K context per slot and q8_0 KV so two concurrent conversations fit the card. Read by both generator scripts via `start.sh`
-- `config/models/multi-long.yaml` — two-agent long-context variant: same as `multi.yaml` at 131072 context per slot (~29-30GiB under load; see the comments in the file)
+- `config/models/multi-long.yaml` — two-agent long-context variant: same as `multi.yaml` at 131072 context per slot (measured ~24GiB steady state; see the comments in the file)
 - The `args` block in these files is a **mapping** of arg name to value (not a list) — that's what makes the `_global.yaml` merge possible; a null value (`~`) means a bare flag with no argument, and values YAML 1.1 would misparse as booleans (notably unquoted `on`) must be quoted
 - `config/chat_template.jinja` — chat template passed to llama-server via `--chat-template-file` together with `--jinja`
 - `config/opencode.json.tmpl` — the OpenCode config template (schema, permissions, disabled providers, plugin, compaction, and the local llama-server provider entry). only the `$PLACEHOLDER` values (`$PROVIDER_KEY`, `$PROVIDER_BASE_URL`, `$MODEL_KEY`, `$MODEL_NAME`, `$MODEL_CONTEXT_LENGTH`, `$MODEL_OUTPUT_LIMIT`) are substituted from the selected model YAML at startup; everything else — including the model's `variants` block — comes verbatim from this file, so add new provider or model-level settings here
