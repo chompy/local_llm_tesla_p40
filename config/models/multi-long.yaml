@@ -10,33 +10,34 @@
 # - scripts/generate_llama_server_cmd.py — builds the exact command line
 #   start_llama_server.sh runs (binary + --port + -hf + merged args)
 # - scripts/generate_opencode_json.py    — syncs the model into OpenCode's
-#   config: display name from model_key, context limit from --ctx-size in the
-#   merged args (both agent instances see the 128K slot limit), per-response
-#   output limit from -n/--predict if present (else 16384), and the provider
-#   baseURL from port
+#   config: display name from model_key, per-slot context window (--ctx-size /
+#   -np; both agent instances see the 128K slot limit), per-response output
+#   limit from -n/--predict if present (else 16384), and the provider baseURL
+#   from port
 
 description: "Two concurrent agents — two slots, 128K ctx each, q8_0 KV"
 model_key: "Swift-1.5-Qwen3.8-27b:Q4KM"
 hf_model: "mradermacher/Swift-1.5-Qwen3.8-27b-i1-GGUF:Q4_K_M"
 
-# Two INDEPENDENT per-slot KV caches: each slot gets its own full 128K q8_0
-# cache, so both agents can genuinely run at 128K and one agent maxing out
-# never starves the other. Do NOT re-add --kv-unified (see _global.yaml): that
-# flag makes all slots share ONE pool sized ctx-size total — under it, the two
-# agents split a single 128K budget and decode failed with "Context size has
-# been exceeded" once their combined tokens crossed ~131K (58K + 73K observed)
-# while VRAM sat half free.
-# Steady state is ~29GiB on this V100 with ~3GiB headroom — the earlier 24.2GiB
-# figure was measured under --kv-unified's half-size shared pool. The KV is
-# fully preallocated for BOTH slots at startup: filling sessions never grows
-# VRAM, so the nvidia-smi number IS this config's ceiling; "both agents rarely
-# at max context" buys decode speed (attention cost scales with USED tokens),
-# not VRAM.
+# Two INDEPENDENT per-slot KV caches of 128K each. NOTE: this build treats
+# --ctx-size as the TOTAL token budget across ALL slots (per-slot = ctx-size /
+# -np; the startup log prints n_ctx_slot), so 262144 here is what buys two full
+# 131072 windows — with the old 131072 each agent only had 64K, and combined
+# usage of ~58K + ~73K crossed that total budget until decode failed with
+# "Context size has been exceeded" while VRAM sat half free. Do NOT re-add
+# --kv-unified (see _global.yaml): it would make the slots SHARE one pool of
+# the same total, letting a busy agent starve the other; without it each slot
+# gets its own partition and one agent maxing out never affects the other.
+# Measured steady state 29,626MiB (~28.9GiB) with ~3.1GiB headroom (the earlier
+# 24.2GiB figure was at half this KV budget). The KV is fully preallocated for
+# BOTH slots at startup: filling sessions never grows VRAM, so the nvidia-smi
+# number IS this config's ceiling; "both agents rarely at max context" buys
+# decode speed (attention cost scales with USED tokens), not VRAM.
 # No system-RAM offloading is involved: llama.cpp has no KV-only RAM offload —
 # getting KV into host RAM means moving whole layers to CPU via -ngl (weights
 # included), which slows every token for both agents. Not needed at this budget.
 args:
-  "--ctx-size": 131072                      # per-slot window; q8_0 KV keeps two slots on the card
+  "--ctx-size": 262144                      # TOTAL across both slots = 2 x 128K per-slot window
   "-ctk": q8_0                              # quantized KV: f16 at two slots would not fit 32GB
   "-ctv": q8_0
   "-np": 2                                  # two parallel slots = two independent KV caches

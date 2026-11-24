@@ -18,10 +18,12 @@ variants); only these placeholders are substituted:
                            build the openai-compatible provider breaks when present)
 - $MODEL_KEY:             model_key from the YAML
 - $MODEL_NAME:            display name derived from model_key (title-cased)
-- $MODEL_CONTEXT_LENGTH:  --ctx-size from the merged args — OpenCode reports the real
-                           window instead of its built-in default. REQUIRED: OpenCode's
-                           schema needs both limit fields, and the template carries a
-                           fixed limit block, so a YAML without --ctx-size is an error.
+- $MODEL_CONTEXT_LENGTH:  per-slot window = --ctx-size divided by -np — this
+                            llama-server build treats --ctx-size as the TOTAL token
+                            budget across all parallel slots (server log: n_ctx_slot),
+                            and OpenCode's limit is PER agent. REQUIRED: OpenCode's
+                            schema needs both limit fields, and the template carries a
+                            fixed limit block, so a YAML without --ctx-size is an error.
 - $MODEL_OUTPUT_LIMIT:    -n/--predict when present (the per-response max_tokens sent
                            to llama-server), otherwise DEFAULT_OUTPUT_LIMIT.
 
@@ -103,12 +105,22 @@ def load_model(yaml_path: str):
             sys.exit(1)
 
     # Dict-form args make these direct lookups (no token scanning needed).
-    ctx_size = arg_int('--ctx-size')
-    if ctx_size is None:
+    ctx_total = arg_int('--ctx-size')
+    if ctx_total is None:
         print(f"Error: no --ctx-size in args for model '{model_key}'. The template carries a "
               f"fixed limit block and OpenCode's schema requires both context and output, "
               f"so every model YAML must define --ctx-size.", file=sys.stderr)
         sys.exit(1)
+
+    # llama-server sizes each slot at ctx-size / -np (the total budget is split
+    # across slots; the startup log prints n_ctx_slot). OpenCode's limit is PER
+    # agent, so report the per-slot window: with -np 2 and ctx 262144 that is
+    # 131072, not 262144. Single-slot modes are unaffected (division by one).
+    n_slots = arg_int('-np') or 1
+    if n_slots < 1:
+        print(f"Error: -np must be >= 1 for model '{model_key}', got {n_slots}", file=sys.stderr)
+        sys.exit(1)
+    ctx_size = ctx_total // n_slots
 
     out_size = None
     for name in ('-n', '--predict', '--n-predict'):
