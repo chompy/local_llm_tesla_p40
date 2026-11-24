@@ -30,6 +30,9 @@ args:
   "--spec-type": draft-mtp                  # MTP spec decode: the GGUF ships its own nextn layer,
                                             # so no separate draft model (and no draft-model VRAM)
   "-ngld": 99                               # keep the MTP/draft layers on GPU too
-  "--kv-unified": ~
+  # --kv-unified is deliberately NOT set: with -np > 1 it makes ALL slots share
+  # ONE KV pool sized ctx-size total, so the agents split a single budget and hit
+  # "Context size has been exceeded" early (with VRAM still half free). Per-slot
+  # caches are what we want — each slot gets its own full ctx-size cache.
   "--reasoning-preserve": ~
   "--cache-idle-slots": ~

@@ -19,20 +19,22 @@ description: "Two concurrent agents — two slots, 128K ctx each, q8_0 KV"
 model_key: "Swift-1.5-Qwen3.8-27b:Q4KM"
 hf_model: "mradermacher/Swift-1.5-Qwen3.8-27b-i1-GGUF:Q4_K_M"
 
-# Measured on this V100 (nvidia-smi, steady state): ~24.2 GiB total, ~8.3GiB
-# headroom — lighter than the pre-launch estimate, because the GGUF weights are
-# 15.7 GiB (not the older ~17.5 figure) and q8_0 KV packs tighter than a naive
-# byte count. The KV pool is fully preallocated at startup for BOTH slots:
-# verified flat at 24.2GiB while prefilling a 120K-token prompt into one slot,
-# so filling sessions never grows VRAM — the nvidia-smi number IS this config's
-# ceiling.
+# Two INDEPENDENT per-slot KV caches: each slot gets its own full 128K q8_0
+# cache, so both agents can genuinely run at 128K and one agent maxing out
+# never starves the other. Do NOT re-add --kv-unified (see _global.yaml): that
+# flag makes all slots share ONE pool sized ctx-size total — under it, the two
+# agents split a single 128K budget and decode failed with "Context size has
+# been exceeded" once their combined tokens crossed ~131K (58K + 73K observed)
+# while VRAM sat half free.
+# Steady state is ~29GiB on this V100 with ~3GiB headroom — the earlier 24.2GiB
+# figure was measured under --kv-unified's half-size shared pool. The KV is
+# fully preallocated for BOTH slots at startup: filling sessions never grows
+# VRAM, so the nvidia-smi number IS this config's ceiling; "both agents rarely
+# at max context" buys decode speed (attention cost scales with USED tokens),
+# not VRAM.
 # No system-RAM offloading is involved: llama.cpp has no KV-only RAM offload —
 # getting KV into host RAM means moving whole layers to CPU via -ngl (weights
 # included), which slows every token for both agents. Not needed at this budget.
-# Note the KV is preallocated in full for BOTH slots at startup: "both agents
-# rarely at max context" does not reduce VRAM usage, it just means decode speed
-# stays near single-agent rates most of the time (attention cost scales with
-# USED tokens, not the cap).
 args:
   "--ctx-size": 131072                      # per-slot window; q8_0 KV keeps two slots on the card
   "-ctk": q8_0                              # quantized KV: f16 at two slots would not fit 32GB
@@ -47,5 +49,6 @@ args:
   "-ub": 2048
   # Single mode's A/B optimum is 7 (bench_draft_max.sh), but with two slots on
   # this V100 the server failed to launch at 7 — the startup VRAM peak exceeded
-  # the card. 2 is verified working (steady state ~24.2GiB, see above).
+  # the card. 2 worked under the old shared-pool budget; with per-slot KV the
+  # steady state rises ~4.5GiB, so if 2 no longer launches, drop to 1 first.
   "--spec-draft-n-max": 2
