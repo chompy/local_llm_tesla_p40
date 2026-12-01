@@ -30,8 +30,15 @@ else
   CMD=$(python3 $SCRIPT_DIR/generate_llama_server_cmd.py "$MODEL_YAML" "$LLAMA_SERVER_BIN") || exit 1
   echo "> Command: $CMD"
 
-  echo "> Starting new $SCREEN_SESSION_NAME session"
-  screen -dmS "$SCREEN_SESSION_NAME" sh -c "cd '$BASE_DIR' && exec $CMD"
+  # Tee the server's output into a log file that scripts/dashboard.py tails for
+  # live slot activity (screen scrollback is not readable from a non-TTY shell,
+  # so the log file is the only reliable stats source). Truncated on each launch;
+  # stdbuf keeps it line-buffered through the pipe. tee exits with the server.
+  LOG_FILE="$BASE_DIR/.runtime/logs/llama-server.log"
+  mkdir -p "$(dirname "$LOG_FILE")" && : > "$LOG_FILE"
+
+  echo "> Starting new $SCREEN_SESSION_NAME session (logging to ${LOG_FILE#$BASE_DIR/})"
+  screen -dmS "$SCREEN_SESSION_NAME" sh -c "cd '$BASE_DIR' && stdbuf -oL -eL $CMD 2>&1 | tee '$LOG_FILE'"
 
   # Also drop a ready-to-copy config for remote OpenCode clients at the repo
   # root: same provider entry, but baseURL pointing at this machine's LAN
